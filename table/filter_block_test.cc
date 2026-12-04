@@ -4,6 +4,8 @@
 
 #include "table/filter_block.h"
 
+#include <string>
+
 #include "gtest/gtest.h"
 #include "leveldb/filter_policy.h"
 #include "util/coding.h"
@@ -117,6 +119,26 @@ TEST_F(FilterBlockTest, MultiChunk) {
   ASSERT_TRUE(reader.KeyMayMatch(9000, "hello"));
   ASSERT_TRUE(!reader.KeyMayMatch(9000, "foo"));
   ASSERT_TRUE(!reader.KeyMayMatch(9000, "bar"));
+}
+
+TEST_F(FilterBlockTest, CorruptBaseLg) {
+  FilterBlockBuilder builder(&policy_);
+  builder.StartBlock(0);
+  builder.AddKey("foo");
+  Slice block = builder.Finish();
+
+  // The last byte of the block holds the filter base as a power of two.  A
+  // corrupt file can put any byte there, including ones that are too large to
+  // shift a 64-bit block offset by.
+  const int kBadBases[] = {64, 127, 128, 255};
+  for (int base_lg : kBadBases) {
+    std::string corrupt(block.data(), block.size());
+    corrupt[corrupt.size() - 1] = static_cast<char>(base_lg);
+    FilterBlockReader reader(&policy_, corrupt);
+    // Such a block carries no usable filters, so every key may match.
+    ASSERT_TRUE(reader.KeyMayMatch(0, "missing")) << base_lg;
+    ASSERT_TRUE(reader.KeyMayMatch(1 << 20, "missing")) << base_lg;
+  }
 }
 
 }  // namespace leveldb
