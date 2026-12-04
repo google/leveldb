@@ -19,6 +19,38 @@
 #include "util/env_posix_test_helper.h"
 #include "util/testutil.h"
 
+namespace {
+
+std::vector<char>* GetArgvZero() {
+  static std::vector<char> program_name;
+  return &program_name;
+}
+
+const char kTestLockHelperSwitch[] = "--test-lock-helper";
+
+int TestLockHelperMain(char* filename_arg) {
+  if (filename_arg == nullptr || filename_arg[0] == '\0') {
+    return 4;
+  }
+
+  leveldb::Env* env = leveldb::Env::Default();
+  if (!env->FileExists(filename_arg)) {
+    return 5;
+  }
+
+  leveldb::FileLock* lock = nullptr;
+  leveldb::Status status = env->LockFile(filename_arg, &lock);
+
+  if (!status.ok()) {
+    return status.IsIOError() ? 0 : 2;
+  }
+
+  leveldb::Status unlock_status = env->UnlockFile(lock);
+  return unlock_status.ok() ? 1 : 3;
+}
+
+}  // namespace
+
 #if HAVE_O_CLOEXEC
 
 namespace {
@@ -28,17 +60,6 @@ namespace {
 constexpr int kTextCloseOnExecHelperExecFailedCode = 61;
 constexpr int kTextCloseOnExecHelperDup2FailedCode = 62;
 constexpr int kTextCloseOnExecHelperFoundOpenFdCode = 63;
-
-// Global set by main() and read in TestCloseOnExec.
-//
-// The argv[0] value is stored in a std::vector instead of a std::string because
-// std::string does not return a mutable pointer to its buffer until C++17.
-//
-// The vector stores the string pointed to by argv[0], plus the trailing null.
-std::vector<char>* GetArgvZero() {
-  static std::vector<char> program_name;
-  return &program_name;
-}
 
 // Command-line switch used to run this test as the CloseOnExecSwitch helper.
 static const char kTestCloseOnExecSwitch[] = "--test-close-on-exec-helper";
@@ -329,9 +350,61 @@ TEST_F(EnvPosixTest, TestCloseOnExecLogger) {
 
 #endif  // HAVE_O_CLOEXEC
 
+TEST_F(EnvPosixTest, TestDuplicateLockDoesNotReleaseLock) {
+  std::string test_dir;
+  ASSERT_LEVELDB_OK(env_->GetTestDirectory(&test_dir));
+  std::string file_path = test_dir + "/duplicate_lock.txt";
+  ASSERT_LEVELDB_OK(WriteStringToFile(env_, "lock test", file_path));
+
+  leveldb::FileLock* lock = nullptr;
+  ASSERT_LEVELDB_OK(env_->LockFile(file_path, &lock));
+
+  leveldb::FileLock* duplicate_lock = nullptr;
+  leveldb::Status duplicate_status =
+      env_->LockFile(file_path, &duplicate_lock);
+  ASSERT_FALSE(duplicate_status.ok());
+  ASSERT_EQ(nullptr, duplicate_lock);
+
+  char switch_buffer[sizeof(kTestLockHelperSwitch)];
+  std::memcpy(switch_buffer, kTestLockHelperSwitch,
+              sizeof(kTestLockHelperSwitch));
+
+  std::vector<char> filename_buffer(file_path.begin(), file_path.end());
+  filename_buffer.push_back('\0');
+
+  char* child_argv[] = {GetArgvZero()->data(), switch_buffer,
+                        filename_buffer.data(), nullptr};
+
+  int child_pid = fork();
+  ASSERT_NE(-1, child_pid);
+  if (child_pid == 0) {
+    ::execv(child_argv[0], child_argv);
+    std::exit(61);
+  }
+
+  int child_status = 0;
+  ASSERT_EQ(child_pid, ::waitpid(child_pid, &child_status, 0));
+
+  ASSERT_LEVELDB_OK(env_->UnlockFile(lock));
+  ASSERT_TRUE(WIFEXITED(child_status));
+  ASSERT_EQ(0, WEXITSTATUS(child_status))
+      << "Another process acquired the lock after a rejected duplicate lock";
+
+  ASSERT_LEVELDB_OK(env_->RemoveFile(file_path));
+}
+
 }  // namespace leveldb
 
 int main(int argc, char** argv) {
+  for (int i = 1; i < argc; ++i) {
+    if (!std::strcmp(argv[i], kTestLockHelperSwitch)) {
+      if (i + 1 >= argc) {
+        return 64;
+      }
+      return TestLockHelperMain(argv[i + 1]);
+    }
+  }
+
 #if HAVE_O_CLOEXEC
   // Check if we're invoked as a helper program, or as the test suite.
   for (int i = 1; i < argc; ++i) {
@@ -340,9 +413,10 @@ int main(int argc, char** argv) {
     }
   }
 
+#endif  // HAVE_O_CLOEXEC
+
   // Save argv[0] early, because googletest may modify argv.
   GetArgvZero()->assign(argv[0], argv[0] + std::strlen(argv[0]) + 1);
-#endif  // HAVE_O_CLOEXEC
 
   // All tests currently run with the same read-only file limits.
   leveldb::EnvPosixTest::SetFileLimits(leveldb::kReadOnlyFileLimit,
