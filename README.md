@@ -52,23 +52,21 @@ cmake -DCMAKE_BUILD_TYPE=Release .. && cmake --build .
 
 ### Building for Windows
 
-First generate the Visual Studio 2017 project/solution files:
+Install CMake 3.22 or newer and Visual Studio 2022 (any edition) with the
+**Desktop development with C++** workload.
+
+Generate the 64-bit Visual Studio solution:
 
 ```cmd
 mkdir build
 cd build
-cmake -G "Visual Studio 15" ..
-```
-The default default will build for x86. For 64-bit run:
-
-```cmd
-cmake -G "Visual Studio 15 Win64" ..
+cmake -G "Visual Studio 17 2022" -A x64 ..
 ```
 
-To compile the Windows solution from the command-line:
+To compile from the command-line:
 
 ```cmd
-devenv /build Debug leveldb.sln
+cmake --build . --config Release
 ```
 
 or open leveldb.sln in Visual Studio and build from within.
