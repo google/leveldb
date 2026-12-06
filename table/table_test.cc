@@ -4,6 +4,8 @@
 
 #include "leveldb/table.h"
 
+#include <cstdint>
+#include <limits>
 #include <map>
 #include <string>
 
@@ -861,6 +863,24 @@ TEST_P(CompressionTableTest, ApproximateOffsetOfCompressed) {
   ASSERT_TRUE(Between(c.ApproximateOffsetOf("k04"), min_z, max_z));
   // Have now emitted two large compressible strings, so adjust expected offset.
   ASSERT_TRUE(Between(c.ApproximateOffsetOf("xyz"), 2 * min_z, 2 * max_z));
+}
+
+TEST(TableTest, BlockHandleSizeOverflow) {
+  // A corrupt sstable can encode a BlockHandle whose size is close to the
+  // maximum value of size_t. ReadBlock() computes `size + kBlockTrailerSize`
+  // to size its scratch buffer; if that addition overflows it under-allocates
+  // and then reads the type/crc trailer far out of bounds.
+  std::string file_contents(64, '\0');
+  StringSource source(file_contents);
+
+  BlockHandle handle;
+  handle.set_offset(0);
+  handle.set_size(std::numeric_limits<uint64_t>::max());
+
+  BlockContents contents;
+  ReadOptions opt;
+  Status s = ReadBlock(&source, opt, handle, &contents);
+  ASSERT_TRUE(!s.ok());
 }
 
 }  // namespace leveldb
