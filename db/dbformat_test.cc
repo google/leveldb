@@ -70,6 +70,12 @@ TEST(FormatTest, InternalKey_DecodeFromEmpty) {
   ASSERT_TRUE(!internal_key.DecodeFrom(""));
 }
 
+TEST(FormatTest, InternalKey_DecodeFromTooShort) {
+  InternalKey internal_key;
+
+  ASSERT_TRUE(!internal_key.DecodeFrom("short"));
+}
+
 TEST(FormatTest, InternalKeyShortSeparator) {
   // When user keys are same
   ASSERT_EQ(IKey("foo", 100, kTypeValue),

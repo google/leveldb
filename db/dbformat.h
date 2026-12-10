@@ -143,7 +143,8 @@ class InternalKey {
 
   bool DecodeFrom(const Slice& s) {
     rep_.assign(s.data(), s.size());
-    return !rep_.empty();
+    ParsedInternalKey parsed;
+    return ParseInternalKey(rep_, &parsed);
   }
 
   Slice Encode() const {
