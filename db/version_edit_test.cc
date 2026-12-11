@@ -5,6 +5,7 @@
 #include "db/version_edit.h"
 
 #include "gtest/gtest.h"
+#include "util/coding.h"
 
 namespace leveldb {
 
@@ -36,6 +37,21 @@ TEST(VersionEditTest, EncodeDecode) {
   edit.SetNextFile(kBig + 200);
   edit.SetLastSequence(kBig + 1000);
   TestEncodeDecode(edit);
+}
+
+TEST(VersionEditTest, ShortInternalKey) {
+  // A new-file record whose "smallest" is shorter than the eight trailing
+  // bytes of an internal key.  ExtractUserKey() underflows on such a key.
+  std::string record;
+  PutVarint32(&record, 7);    // kNewFile
+  PutVarint32(&record, 0);    // level
+  PutVarint64(&record, 1);    // file number
+  PutVarint64(&record, 100);  // file size
+  PutLengthPrefixedSlice(&record, "short");
+  PutLengthPrefixedSlice(&record, InternalKey("zoo", 600, kTypeValue).Encode());
+
+  VersionEdit edit;
+  ASSERT_TRUE(!edit.DecodeFrom(record).ok());
 }
 
 }  // namespace leveldb
