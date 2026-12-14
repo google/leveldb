@@ -55,6 +55,36 @@ TEST_F(EnvWindowsTest, TestOpenOnRead) {
   ASSERT_LEVELDB_OK(env_->RemoveFile(test_file));
 }
 
+TEST_F(EnvWindowsTest, TestReadOffsetOverflow) {
+  std::string test_dir;
+  ASSERT_LEVELDB_OK(env_->GetTestDirectory(&test_dir));
+  std::string test_file = test_dir + "/read_offset_overflow.txt";
+
+  const char kFileData[] = "abcdefghijklmnopqrstuvwxyz";
+  const size_t kFileSize = sizeof(kFileData) - 1;
+  ASSERT_LEVELDB_OK(
+      WriteStringToFile(env_, Slice(kFileData, kFileSize), test_file));
+
+  // Only one read-only file is opened, so it stays under the mmap limit and
+  // this is the memory-mapped leveldb::RandomAccessFile implementation.
+  leveldb::RandomAccessFile* file;
+  ASSERT_LEVELDB_OK(env_->NewRandomAccessFile(test_file, &file));
+
+  // "offset + n" wraps around 2^64 back into the file, so the read starts far
+  // past the end of the mapping and must be rejected.
+  const uint64_t kWrappingOffset = ~static_cast<uint64_t>(0) - kFileSize + 1;
+  char scratch[kFileSize];
+  Slice read_result;
+  EXPECT_FALSE(
+      file->Read(kWrappingOffset, kFileSize, &read_result, scratch).ok());
+
+  ASSERT_LEVELDB_OK(file->Read(0, kFileSize, &read_result, scratch));
+  EXPECT_EQ(read_result, Slice(kFileData, kFileSize));
+
+  delete file;
+  ASSERT_LEVELDB_OK(env_->RemoveFile(test_file));
+}
+
 }  // namespace leveldb
 
 int main(int argc, char** argv) {
