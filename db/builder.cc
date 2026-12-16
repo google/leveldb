@@ -29,21 +29,42 @@ Status BuildTable(const std::string& dbname, Env* env, const Options& options,
     }
 
     TableBuilder* builder = new TableBuilder(options, file);
-    meta->smallest.DecodeFrom(iter->key());
     Slice key;
+    std::string prev_key;
+    bool has_prev = false;
     for (; iter->Valid(); iter->Next()) {
       key = iter->key();
+      ParsedInternalKey parsed_key;
+      if (!ParseInternalKey(key, &parsed_key) ||
+          (has_prev &&
+           options.comparator->Compare(key, Slice(prev_key)) <= 0)) {
+        s = Status::Corruption("corrupt internal key during BuildTable");
+        break;
+      }
+      if (!has_prev) {
+        meta->smallest.DecodeFrom(key);
+      }
       builder->Add(key, iter->value());
+      if (!builder->status().ok()) {
+        s = builder->status();
+        break;
+      }
+      prev_key.assign(key.data(), key.size());
+      has_prev = true;
     }
-    if (!key.empty()) {
-      meta->largest.DecodeFrom(key);
+    if (s.ok() && has_prev) {
+      meta->largest.DecodeFrom(prev_key);
     }
 
     // Finish and check for builder errors
-    s = builder->Finish();
     if (s.ok()) {
-      meta->file_size = builder->FileSize();
-      assert(meta->file_size > 0);
+      s = builder->Finish();
+      if (s.ok()) {
+        meta->file_size = builder->FileSize();
+        assert(meta->file_size > 0);
+      }
+    } else {
+      builder->Abandon();
     }
     delete builder;
 

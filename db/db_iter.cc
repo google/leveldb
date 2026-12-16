@@ -63,7 +63,11 @@ class DBIter : public Iterator {
   bool Valid() const override { return valid_; }
   Slice key() const override {
     assert(valid_);
-    return (direction_ == kForward) ? ExtractUserKey(iter_->key()) : saved_key_;
+    if (direction_ == kForward) {
+      Slice k = iter_->key();
+      return k.size() >= 8 ? ExtractUserKey(k) : Slice();
+    }
+    return saved_key_;
   }
   Slice value() const override {
     assert(valid_);
@@ -159,7 +163,14 @@ void DBIter::Next() {
     // saved_key_ already contains the key to skip past.
   } else {
     // Store in saved_key_ the current key so we skip it below.
-    SaveKey(ExtractUserKey(iter_->key()), &saved_key_);
+    Slice k = iter_->key();
+    if (k.size() < 8) {
+      status_ = Status::Corruption("corrupted internal key in DBIter");
+      valid_ = false;
+      saved_key_.clear();
+      return;
+    }
+    SaveKey(ExtractUserKey(k), &saved_key_);
 
     // iter_ is pointing to current key. We can now safely move to the next to
     // avoid checking current key.
@@ -213,7 +224,15 @@ void DBIter::Prev() {
     // iter_ is pointing at the current entry.  Scan backwards until
     // the key changes so we can use the normal reverse scanning code.
     assert(iter_->Valid());  // Otherwise valid_ would have been false
-    SaveKey(ExtractUserKey(iter_->key()), &saved_key_);
+    Slice k = iter_->key();
+    if (k.size() < 8) {
+      status_ = Status::Corruption("corrupted internal key in DBIter");
+      valid_ = false;
+      saved_key_.clear();
+      ClearSavedValue();
+      return;
+    }
+    SaveKey(ExtractUserKey(k), &saved_key_);
     while (true) {
       iter_->Prev();
       if (!iter_->Valid()) {
@@ -222,8 +241,15 @@ void DBIter::Prev() {
         ClearSavedValue();
         return;
       }
-      if (user_comparator_->Compare(ExtractUserKey(iter_->key()), saved_key_) <
-          0) {
+      Slice prev_key = iter_->key();
+      if (prev_key.size() < 8) {
+        status_ = Status::Corruption("corrupted internal key in DBIter");
+        valid_ = false;
+        saved_key_.clear();
+        ClearSavedValue();
+        return;
+      }
+      if (user_comparator_->Compare(ExtractUserKey(prev_key), saved_key_) < 0) {
         break;
       }
     }
@@ -256,7 +282,7 @@ void DBIter::FindPrevUserEntry() {
             std::string empty;
             swap(empty, saved_value_);
           }
-          SaveKey(ExtractUserKey(iter_->key()), &saved_key_);
+          SaveKey(ikey.user_key, &saved_key_);
           saved_value_.assign(raw_value.data(), raw_value.size());
         }
       }

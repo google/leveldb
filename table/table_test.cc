@@ -4,24 +4,27 @@
 
 #include "leveldb/table.h"
 
-#include <map>
-#include <string>
-
-#include "gtest/gtest.h"
 #include "db/dbformat.h"
 #include "db/memtable.h"
 #include "db/write_batch_internal.h"
+#include <map>
+#include <string>
+
 #include "leveldb/db.h"
 #include "leveldb/env.h"
 #include "leveldb/iterator.h"
 #include "leveldb/options.h"
 #include "leveldb/table_builder.h"
+
 #include "table/block.h"
 #include "table/block_builder.h"
 #include "table/format.h"
+#include "table/merger.h"
 #include "util/coding.h"
 #include "util/random.h"
 #include "util/testutil.h"
+
+#include "gtest/gtest.h"
 
 namespace leveldb {
 
@@ -663,6 +666,78 @@ TEST_F(Harness, CorruptedBlockEntryLengthOverflow) {
   delete iter;
 }
 
+TEST_F(Harness, CorruptedShortInternalKeyInBlock) {
+  std::string valid_ikey;
+  AppendInternalKey(&valid_ikey, ParsedInternalKey("key_a", 10, kTypeValue));
+  std::string seek_ikey;
+  AppendInternalKey(&seek_ikey, ParsedInternalKey("key_b", 10, kTypeValue));
+
+  // Entry 0: valid internal key. Entry 1: corrupt 0-byte key (sh=0, ns=0,
+  // vl=0).
+  std::string data;
+  PutVarint32(&data, 0);
+  PutVarint32(&data, static_cast<uint32_t>(valid_ikey.size()));
+  PutVarint32(&data, 1);
+  data.append(valid_ikey);
+  data.push_back('v');
+  PutVarint32(&data, 0);  // shared = 0
+  PutVarint32(&data, 0);  // non_shared = 0 (corrupt internal key)
+  PutVarint32(&data, 0);  // value_length = 0
+  PutFixed32(&data, 0);   // restart[0] = 0
+  PutFixed32(&data, 1);   // num_restarts = 1
+
+  BlockContents contents;
+  contents.data = Slice(data);
+  contents.cachable = false;
+  contents.heap_allocated = false;
+  Block block(contents);
+
+  InternalKeyComparator icmp(BytewiseComparator());
+  Iterator* iter = block.NewIterator(&icmp);
+  iter->SeekToFirst();
+  ASSERT_TRUE(iter->Valid());
+  EXPECT_EQ(valid_ikey, iter->key().ToString());
+  iter->Next();
+  EXPECT_FALSE(iter->Valid());
+  EXPECT_TRUE(iter->status().IsCorruption());
+  delete iter;
+
+  // Short target in Seek under InternalKeyComparator must return Corruption.
+  iter = block.NewIterator(&icmp);
+  iter->Seek(Slice(""));
+  EXPECT_FALSE(iter->Valid());
+  EXPECT_TRUE(iter->status().IsCorruption());
+  delete iter;
+
+  // BytewiseComparator raw blocks may legitimately contain empty keys.
+  iter = block.NewIterator(BytewiseComparator());
+  iter->SeekToFirst();
+  ASSERT_TRUE(iter->Valid());
+  iter->Next();
+  EXPECT_TRUE(iter->Valid());
+  EXPECT_EQ("", iter->key().ToString());
+  EXPECT_TRUE(iter->status().ok());
+  delete iter;
+
+  // Block whose restart point itself has a 0-byte internal key.
+  std::string restart_corrupt;
+  PutVarint32(&restart_corrupt, 0);
+  PutVarint32(&restart_corrupt, 0);
+  PutVarint32(&restart_corrupt, 0);
+  PutFixed32(&restart_corrupt, 0);
+  PutFixed32(&restart_corrupt, 1);
+  BlockContents restart_contents;
+  restart_contents.data = Slice(restart_corrupt);
+  restart_contents.cachable = false;
+  restart_contents.heap_allocated = false;
+  Block restart_block(restart_contents);
+  iter = restart_block.NewIterator(&icmp);
+  iter->Seek(Slice(seek_ikey));
+  EXPECT_FALSE(iter->Valid());
+  EXPECT_TRUE(iter->status().IsCorruption());
+  delete iter;
+}
+
 // Test the empty key
 TEST_F(Harness, SimpleEmptyKey) {
   for (int i = 0; i < kNumTestArgs; i++) {
@@ -861,6 +936,102 @@ TEST_P(CompressionTableTest, ApproximateOffsetOfCompressed) {
   ASSERT_TRUE(Between(c.ApproximateOffsetOf("k04"), min_z, max_z));
   // Have now emitted two large compressible strings, so adjust expected offset.
   ASSERT_TRUE(Between(c.ApproximateOffsetOf("xyz"), 2 * min_z, 2 * max_z));
+}
+
+namespace {
+
+class VectorIterator : public Iterator {
+ public:
+  explicit VectorIterator(std::vector<std::pair<std::string, std::string>> data)
+      : data_(std::move(data)), index_(data_.size()) {}
+
+  bool Valid() const override { return index_ < data_.size(); }
+  void SeekToFirst() override { index_ = data_.empty() ? data_.size() : 0; }
+  void SeekToLast() override {
+    index_ = data_.empty() ? data_.size() : data_.size() - 1;
+  }
+  void Seek(const Slice& target) override {
+    index_ = 0;
+    while (index_ < data_.size() &&
+           Slice(data_[index_].first).compare(target) < 0) {
+      ++index_;
+    }
+  }
+  void Next() override {
+    if (index_ < data_.size()) ++index_;
+  }
+  void Prev() override {
+    if (index_ == 0) {
+      index_ = data_.size();
+    } else if (index_ < data_.size()) {
+      --index_;
+    }
+  }
+  Slice key() const override { return Slice(data_[index_].first); }
+  Slice value() const override { return Slice(data_[index_].second); }
+  Status status() const override { return Status::OK(); }
+
+ private:
+  std::vector<std::pair<std::string, std::string>> data_;
+  size_t index_;
+};
+
+}  // namespace
+
+TEST(TableTest, TableBuilderRejectsCorruptAndOutOfOrderInternalKeys) {
+  InternalKeyComparator icmp(BytewiseComparator());
+  Options options;
+  options.comparator = &icmp;
+
+  std::string key_a, key_b;
+  AppendInternalKey(&key_a, ParsedInternalKey("a", 2, kTypeValue));
+  AppendInternalKey(&key_b, ParsedInternalKey("b", 1, kTypeValue));
+
+  // Reject < 8-byte internal key.
+  {
+    StringSink sink;
+    TableBuilder builder(options, &sink);
+    builder.Add(Slice(key_a), Slice("va"));
+    EXPECT_LEVELDB_OK(builder.status());
+    builder.Add(Slice(""), Slice(""));
+    EXPECT_TRUE(builder.status().IsCorruption());
+    builder.Abandon();
+  }
+
+  // Reject out-of-order internal keys even in Release builds.
+  {
+    StringSink sink;
+    TableBuilder builder(options, &sink);
+    builder.Add(Slice(key_b), Slice("vb"));
+    EXPECT_LEVELDB_OK(builder.status());
+    builder.Add(Slice(key_a), Slice("va"));
+    EXPECT_TRUE(builder.status().IsCorruption());
+    builder.Abandon();
+  }
+}
+
+TEST(TableTest, MergingIteratorRejectsCorruptShortInternalKey) {
+  InternalKeyComparator icmp(BytewiseComparator());
+  std::string key_a, key_b;
+  AppendInternalKey(&key_a, ParsedInternalKey("a", 2, kTypeValue));
+  AppendInternalKey(&key_b, ParsedInternalKey("b", 1, kTypeValue));
+
+  Iterator* children[2];
+  children[0] = new VectorIterator({{key_a, "va"}, {"", ""}});
+  children[1] = new VectorIterator({{key_b, "vb"}});
+  Iterator* merger = NewMergingIterator(&icmp, children, 2);
+
+  merger->SeekToFirst();
+  ASSERT_TRUE(merger->Valid());
+  EXPECT_EQ(key_a, merger->key().ToString());
+  merger->Next();
+  EXPECT_FALSE(merger->Valid());
+  EXPECT_TRUE(merger->status().IsCorruption());
+
+  merger->SeekToLast();
+  EXPECT_FALSE(merger->Valid());
+  EXPECT_TRUE(merger->status().IsCorruption());
+  delete merger;
 }
 
 }  // namespace leveldb

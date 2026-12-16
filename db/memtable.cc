@@ -12,9 +12,15 @@
 namespace leveldb {
 
 static Slice GetLengthPrefixedSlice(const char* data) {
+  if (data == nullptr) {
+    return Slice();
+  }
   uint32_t len;
   const char* p = data;
   p = GetVarint32Ptr(p, p + 5, &len);  // +5: we assume "p" is not corrupted
+  if (p == nullptr) {
+    return Slice();
+  }
   return Slice(p, len);
 }
 
@@ -61,6 +67,9 @@ class MemTableIterator : public Iterator {
   Slice key() const override { return GetLengthPrefixedSlice(iter_.key()); }
   Slice value() const override {
     Slice key_slice = GetLengthPrefixedSlice(iter_.key());
+    if (key_slice.data() == nullptr) {
+      return Slice();
+    }
     return GetLengthPrefixedSlice(key_slice.data() + key_slice.size());
   }
 
@@ -116,6 +125,10 @@ bool MemTable::Get(const LookupKey& key, std::string* value, Status* s) {
     const char* entry = iter.key();
     uint32_t key_length;
     const char* key_ptr = GetVarint32Ptr(entry, entry + 5, &key_length);
+    if (key_ptr == nullptr || key_length < 8) {
+      *s = Status::Corruption("corrupt internal key in MemTable");
+      return true;
+    }
     if (comparator_.comparator.user_comparator()->Compare(
             Slice(key_ptr, key_length - 8), key.user_key()) == 0) {
       // Correct user key

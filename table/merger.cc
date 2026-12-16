@@ -4,8 +4,11 @@
 
 #include "table/merger.h"
 
+#include <cstring>
+
 #include "leveldb/comparator.h"
 #include "leveldb/iterator.h"
+
 #include "table/iterator_wrapper.h"
 
 namespace leveldb {
@@ -15,6 +18,9 @@ class MergingIterator : public Iterator {
  public:
   MergingIterator(const Comparator* comparator, Iterator** children, int n)
       : comparator_(comparator),
+        is_internal_key_(comparator != nullptr &&
+                         std::strcmp(comparator->Name(),
+                                     "leveldb.InternalKeyComparator") == 0),
         children_(new IteratorWrapper[n]),
         n_(n),
         current_(nullptr),
@@ -61,13 +67,31 @@ class MergingIterator : public Iterator {
     // the smallest child and key() == current_->key().  Otherwise,
     // we explicitly position the non-current_ children.
     if (direction_ != kForward) {
+      Slice current_key = key();
+      if (is_internal_key_ && current_key.size() < 8) {
+        if (status_.ok()) {
+          status_ =
+              Status::Corruption("corrupt internal key in MergingIterator");
+        }
+        current_ = nullptr;
+        return;
+      }
       for (int i = 0; i < n_; i++) {
         IteratorWrapper* child = &children_[i];
         if (child != current_) {
-          child->Seek(key());
-          if (child->Valid() &&
-              comparator_->Compare(key(), child->key()) == 0) {
-            child->Next();
+          child->Seek(current_key);
+          if (child->Valid()) {
+            if (is_internal_key_ && child->key().size() < 8) {
+              if (status_.ok()) {
+                status_ = Status::Corruption(
+                    "corrupt internal key in MergingIterator");
+              }
+              current_ = nullptr;
+              return;
+            }
+            if (comparator_->Compare(current_key, child->key()) == 0) {
+              child->Next();
+            }
           }
         }
       }
@@ -87,10 +111,19 @@ class MergingIterator : public Iterator {
     // the largest child and key() == current_->key().  Otherwise,
     // we explicitly position the non-current_ children.
     if (direction_ != kReverse) {
+      Slice current_key = key();
+      if (is_internal_key_ && current_key.size() < 8) {
+        if (status_.ok()) {
+          status_ =
+              Status::Corruption("corrupt internal key in MergingIterator");
+        }
+        current_ = nullptr;
+        return;
+      }
       for (int i = 0; i < n_; i++) {
         IteratorWrapper* child = &children_[i];
         if (child != current_) {
-          child->Seek(key());
+          child->Seek(current_key);
           if (child->Valid()) {
             // Child is at first entry >= key().  Step back one to be < key()
             child->Prev();
@@ -118,6 +151,9 @@ class MergingIterator : public Iterator {
   }
 
   Status status() const override {
+    if (!status_.ok()) {
+      return status_;
+    }
     Status status;
     for (int i = 0; i < n_; i++) {
       status = children_[i].status();
@@ -139,10 +175,12 @@ class MergingIterator : public Iterator {
   // For now we use a simple array since we expect a very small number
   // of children in leveldb.
   const Comparator* comparator_;
+  const bool is_internal_key_;
   IteratorWrapper* children_;
   int n_;
   IteratorWrapper* current_;
   Direction direction_;
+  Status status_;
 };
 
 void MergingIterator::FindSmallest() {
@@ -150,6 +188,14 @@ void MergingIterator::FindSmallest() {
   for (int i = 0; i < n_; i++) {
     IteratorWrapper* child = &children_[i];
     if (child->Valid()) {
+      if (is_internal_key_ && child->key().size() < 8) {
+        if (status_.ok()) {
+          status_ =
+              Status::Corruption("corrupt internal key in MergingIterator");
+        }
+        current_ = nullptr;
+        return;
+      }
       if (smallest == nullptr) {
         smallest = child;
       } else if (comparator_->Compare(child->key(), smallest->key()) < 0) {
@@ -165,6 +211,14 @@ void MergingIterator::FindLargest() {
   for (int i = n_ - 1; i >= 0; i--) {
     IteratorWrapper* child = &children_[i];
     if (child->Valid()) {
+      if (is_internal_key_ && child->key().size() < 8) {
+        if (status_.ok()) {
+          status_ =
+              Status::Corruption("corrupt internal key in MergingIterator");
+        }
+        current_ = nullptr;
+        return;
+      }
       if (largest == nullptr) {
         largest = child;
       } else if (comparator_->Compare(child->key(), largest->key()) > 0) {

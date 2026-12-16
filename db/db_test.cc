@@ -4,25 +4,30 @@
 
 #include "leveldb/db.h"
 
+#include "db/builder.h"
+#include "db/db_impl.h"
+#include "db/db_iter.h"
+#include "db/filename.h"
+#include "db/table_cache.h"
+#include "db/version_set.h"
+#include "db/write_batch_internal.h"
 #include <atomic>
 #include <cinttypes>
 #include <string>
 
-#include "gtest/gtest.h"
-#include "db/db_impl.h"
-#include "db/filename.h"
-#include "db/version_set.h"
-#include "db/write_batch_internal.h"
 #include "leveldb/cache.h"
 #include "leveldb/env.h"
 #include "leveldb/filter_policy.h"
 #include "leveldb/table.h"
+
 #include "port/port.h"
 #include "port/thread_annotations.h"
 #include "util/hash.h"
 #include "util/logging.h"
 #include "util/mutexlock.h"
 #include "util/testutil.h"
+
+#include "gtest/gtest.h"
 
 namespace leveldb {
 
@@ -2355,6 +2360,122 @@ TEST_F(DBTest, Randomized) {
     if (model_snap != nullptr) model.ReleaseSnapshot(model_snap);
     if (db_snap != nullptr) db_->ReleaseSnapshot(db_snap);
   } while (ChangeOptions());
+}
+
+namespace {
+
+class FakeInternalIterator : public Iterator {
+ public:
+  explicit FakeInternalIterator(
+      std::vector<std::pair<std::string, std::string>> entries)
+      : entries_(std::move(entries)), index_(entries_.size()) {}
+
+  bool Valid() const override { return index_ < entries_.size(); }
+  void SeekToFirst() override {
+    index_ = entries_.empty() ? entries_.size() : 0;
+  }
+  void SeekToLast() override {
+    index_ = entries_.empty() ? entries_.size() : entries_.size() - 1;
+  }
+  void Seek(const Slice& target) override {
+    index_ = 0;
+    while (index_ < entries_.size() &&
+           Slice(entries_[index_].first).compare(target) < 0) {
+      ++index_;
+    }
+  }
+  void Next() override {
+    if (index_ < entries_.size()) ++index_;
+  }
+  void Prev() override {
+    if (index_ == 0) {
+      index_ = entries_.size();
+    } else if (index_ < entries_.size()) {
+      --index_;
+    }
+  }
+  Slice key() const override { return Slice(entries_[index_].first); }
+  Slice value() const override { return Slice(entries_[index_].second); }
+  Status status() const override { return Status::OK(); }
+
+  void CorruptKeyAt(size_t pos, std::string replacement) {
+    entries_[pos].first = std::move(replacement);
+  }
+
+ private:
+  std::vector<std::pair<std::string, std::string>> entries_;
+  size_t index_;
+};
+
+}  // namespace
+
+TEST_F(DBTest, BuildTableRejectsCorruptInternalKeys) {
+  InternalKeyComparator icmp(BytewiseComparator());
+  Options options = CurrentOptions();
+  options.comparator = &icmp;
+  TableCache table_cache(dbname_, options, 10);
+
+  std::string key_a, key_b;
+  AppendInternalKey(&key_a, ParsedInternalKey("a", 2, kTypeValue));
+  AppendInternalKey(&key_b, ParsedInternalKey("b", 1, kTypeValue));
+
+  // Case 1: 0-byte corrupt internal key in input iterator.
+  {
+    FakeInternalIterator iter({{key_a, "va"}, {"", ""}, {key_b, "vb"}});
+    FileMetaData meta;
+    meta.number = 9001;
+    Status s = BuildTable(dbname_, env_, options, &table_cache, &iter, &meta);
+    EXPECT_TRUE(s.IsCorruption()) << s.ToString();
+    EXPECT_EQ(0u, meta.file_size);
+    EXPECT_FALSE(env_->FileExists(TableFileName(dbname_, meta.number)));
+  }
+
+  // Case 2: out-of-order internal keys in input iterator.
+  {
+    FakeInternalIterator iter({{key_b, "vb"}, {key_a, "va"}});
+    FileMetaData meta;
+    meta.number = 9002;
+    Status s = BuildTable(dbname_, env_, options, &table_cache, &iter, &meta);
+    EXPECT_TRUE(s.IsCorruption()) << s.ToString();
+    EXPECT_EQ(0u, meta.file_size);
+    EXPECT_FALSE(env_->FileExists(TableFileName(dbname_, meta.number)));
+  }
+}
+
+TEST_F(DBTest, DBIterGuardsCorruptShortInternalKey) {
+  std::string key_a, key_b;
+  AppendInternalKey(&key_a, ParsedInternalKey("a", 2, kTypeValue));
+  AppendInternalKey(&key_b, ParsedInternalKey("b", 1, kTypeValue));
+
+  // Forward Next() when current underlying key is corrupted in-place to 0
+  // bytes.
+  {
+    auto* raw = new FakeInternalIterator({{key_a, "va"}, {key_b, "vb"}});
+    Iterator* iter =
+        NewDBIterator(dbfull(), BytewiseComparator(), raw, 10, /*seed=*/1);
+    iter->SeekToFirst();
+    ASSERT_TRUE(iter->Valid());
+    raw->CorruptKeyAt(0, "");
+    EXPECT_EQ("", iter->key().ToString());
+    iter->Next();
+    EXPECT_FALSE(iter->Valid());
+    EXPECT_TRUE(iter->status().IsCorruption());
+    delete iter;
+  }
+
+  // Reverse Prev() when stepping onto a corrupt 0-byte key.
+  {
+    auto* raw = new FakeInternalIterator({{"", ""}, {key_b, "vb"}});
+    Iterator* iter =
+        NewDBIterator(dbfull(), BytewiseComparator(), raw, 10, /*seed=*/1);
+    iter->SeekToFirst();
+    ASSERT_TRUE(iter->Valid());
+    EXPECT_EQ("b", iter->key().ToString());
+    iter->Prev();
+    EXPECT_FALSE(iter->Valid());
+    EXPECT_TRUE(iter->status().IsCorruption());
+    delete iter;
+  }
 }
 
 }  // namespace leveldb

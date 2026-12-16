@@ -8,9 +8,11 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include "leveldb/comparator.h"
+
 #include "table/format.h"
 #include "util/coding.h"
 #include "util/logging.h"
@@ -78,6 +80,7 @@ static inline const char* DecodeEntry(const char* p, const char* limit,
 class Block::Iter : public Iterator {
  private:
   const Comparator* const comparator_;
+  const bool is_internal_key_;
   const char* const data_;       // underlying block contents
   uint32_t const restarts_;      // Offset of restart array (list of fixed32)
   uint32_t const num_restarts_;  // Number of uint32_t entries in restart array
@@ -117,6 +120,9 @@ class Block::Iter : public Iterator {
   Iter(const Comparator* comparator, const char* data, uint32_t restarts,
        uint32_t num_restarts)
       : comparator_(comparator),
+        is_internal_key_(comparator != nullptr &&
+                         std::strcmp(comparator->Name(),
+                                     "leveldb.InternalKeyComparator") == 0),
         data_(data),
         restarts_(restarts),
         num_restarts_(num_restarts),
@@ -163,6 +169,10 @@ class Block::Iter : public Iterator {
   }
 
   void Seek(const Slice& target) override {
+    if (is_internal_key_ && target.size() < 8) {
+      CorruptionError();
+      return;
+    }
     // Binary search in restart array to find the last restart point
     // with a key < target
     uint32_t left = 0;
@@ -192,7 +202,8 @@ class Block::Iter : public Iterator {
       const char* key_ptr =
           DecodeEntry(data_ + region_offset, data_ + restarts_, &shared,
                       &non_shared, &value_length);
-      if (key_ptr == nullptr || (shared != 0)) {
+      if (key_ptr == nullptr || (shared != 0) ||
+          (is_internal_key_ && non_shared < 8)) {
         CorruptionError();
         return;
       }
@@ -268,6 +279,10 @@ class Block::Iter : public Iterator {
     } else {
       key_.resize(shared);
       key_.append(p, non_shared);
+      if (is_internal_key_ && key_.size() < 8) {
+        CorruptionError();
+        return false;
+      }
       value_ = Slice(p + non_shared, value_length);
       while (restart_index_ + 1 < num_restarts_ &&
              GetRestartPoint(restart_index_ + 1) < current_) {

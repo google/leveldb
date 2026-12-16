@@ -939,6 +939,10 @@ Status DBImpl::DoCompactionWork(CompactionState* compact) {
     }
 
     Slice key = input->key();
+    if (key.size() < 8) {
+      status = Status::Corruption("corrupt internal key during compaction");
+      break;
+    }
     if (compact->compaction->ShouldStopBefore(key) &&
         compact->builder != nullptr) {
       status = FinishCompactionOutputFile(compact, input);
@@ -1005,6 +1009,10 @@ Status DBImpl::DoCompactionWork(CompactionState* compact) {
       }
       compact->current_output()->largest.DecodeFrom(key);
       compact->builder->Add(key, input->value());
+      if (!compact->builder->status().ok()) {
+        status = compact->builder->status();
+        break;
+      }
 
       // Close output file if it is big enough
       if (compact->builder->FileSize() >=
