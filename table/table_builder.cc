@@ -5,11 +5,13 @@
 #include "leveldb/table_builder.h"
 
 #include <cassert>
+#include <cstring>
 
 #include "leveldb/comparator.h"
 #include "leveldb/env.h"
 #include "leveldb/filter_policy.h"
 #include "leveldb/options.h"
+
 #include "table/block_builder.h"
 #include "table/filter_block.h"
 #include "table/format.h"
@@ -28,6 +30,9 @@ struct TableBuilder::Rep {
         index_block(&index_block_options),
         num_entries(0),
         closed(false),
+        is_internal_key(opt.comparator != nullptr &&
+                        std::strcmp(opt.comparator->Name(),
+                                    "leveldb.InternalKeyComparator") == 0),
         filter_block(opt.filter_policy == nullptr
                          ? nullptr
                          : new FilterBlockBuilder(opt.filter_policy)),
@@ -45,6 +50,7 @@ struct TableBuilder::Rep {
   std::string last_key;
   int64_t num_entries;
   bool closed;  // Either Finish() or Abandon() has been called.
+  const bool is_internal_key;
   FilterBlockBuilder* filter_block;
 
   // We do not emit the index entry for a block until we have seen the
@@ -95,8 +101,15 @@ void TableBuilder::Add(const Slice& key, const Slice& value) {
   Rep* r = rep_;
   assert(!r->closed);
   if (!ok()) return;
-  if (r->num_entries > 0) {
-    assert(r->options.comparator->Compare(key, Slice(r->last_key)) > 0);
+  if (r->is_internal_key && key.size() < 8) {
+    r->status =
+        Status::Corruption("corrupt internal key size < 8 in TableBuilder");
+    return;
+  }
+  if (r->num_entries > 0 &&
+      r->options.comparator->Compare(key, Slice(r->last_key)) <= 0) {
+    r->status = Status::Corruption("out-of-order key in TableBuilder");
+    return;
   }
 
   if (r->pending_index_entry) {

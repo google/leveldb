@@ -45,6 +45,18 @@ const char* InternalKeyComparator::Name() const {
 }
 
 int InternalKeyComparator::Compare(const Slice& akey, const Slice& bkey) const {
+  // Guard against corrupt internal keys (< 8 bytes) so ExtractUserKey and
+  // DecodeFixed64 can never underflow or read out of bounds. Define a strict
+  // weak ordering where invalid keys sort before all valid keys.
+  const bool a_valid = akey.size() >= 8;
+  const bool b_valid = bkey.size() >= 8;
+  if (!a_valid || !b_valid) {
+    if (a_valid != b_valid) {
+      return a_valid ? +1 : -1;
+    }
+    return akey.compare(bkey);
+  }
+
   // Order by:
   //    increasing user key (according to user-supplied comparator)
   //    decreasing sequence number
@@ -64,6 +76,9 @@ int InternalKeyComparator::Compare(const Slice& akey, const Slice& bkey) const {
 
 void InternalKeyComparator::FindShortestSeparator(std::string* start,
                                                   const Slice& limit) const {
+  if (start->size() < 8 || limit.size() < 8) {
+    return;
+  }
   // Attempt to shorten the user portion of the key
   Slice user_start = ExtractUserKey(*start);
   Slice user_limit = ExtractUserKey(limit);
@@ -82,6 +97,9 @@ void InternalKeyComparator::FindShortestSeparator(std::string* start,
 }
 
 void InternalKeyComparator::FindShortSuccessor(std::string* key) const {
+  if (key->size() < 8) {
+    return;
+  }
   Slice user_key = ExtractUserKey(*key);
   std::string tmp(user_key.data(), user_key.size());
   user_comparator_->FindShortSuccessor(&tmp);
@@ -104,13 +122,16 @@ void InternalFilterPolicy::CreateFilter(const Slice* keys, int n,
   // adjusting keys[].
   Slice* mkey = const_cast<Slice*>(keys);
   for (int i = 0; i < n; i++) {
-    mkey[i] = ExtractUserKey(keys[i]);
+    mkey[i] = keys[i].size() >= 8 ? ExtractUserKey(keys[i]) : Slice();
     // TODO(sanjay): Suppress dups?
   }
   user_policy_->CreateFilter(keys, n, dst);
 }
 
 bool InternalFilterPolicy::KeyMayMatch(const Slice& key, const Slice& f) const {
+  if (key.size() < 8) {
+    return false;
+  }
   return user_policy_->KeyMayMatch(ExtractUserKey(key), f);
 }
 
