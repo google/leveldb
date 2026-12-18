@@ -137,6 +137,22 @@ TEST(Coding, Varint32Overflow) {
                              &result) == nullptr);
 }
 
+TEST(Coding, Varint32OverflowAtMaxLength) {
+  uint32_t result;
+  // Five-byte encodings whose final byte sets bits above bit 31.
+  std::string input("\x80\x80\x80\x80\x10");
+  ASSERT_TRUE(GetVarint32Ptr(input.data(), input.data() + input.size(),
+                             &result) == nullptr);
+  input = "\xff\xff\xff\xff\x7f";
+  ASSERT_TRUE(GetVarint32Ptr(input.data(), input.data() + input.size(),
+                             &result) == nullptr);
+  // The maximum value still decodes.
+  input = "\xff\xff\xff\xff\x0f";
+  ASSERT_TRUE(GetVarint32Ptr(input.data(), input.data() + input.size(),
+                             &result) == input.data() + input.size());
+  ASSERT_EQ(0xffffffffu, result);
+}
+
 TEST(Coding, Varint32Truncation) {
   uint32_t large_value = (1u << 31) + 100;
   std::string s;
@@ -155,6 +171,22 @@ TEST(Coding, Varint64Overflow) {
   std::string input("\x81\x82\x83\x84\x85\x81\x82\x83\x84\x85\x11");
   ASSERT_TRUE(GetVarint64Ptr(input.data(), input.data() + input.size(),
                              &result) == nullptr);
+}
+
+TEST(Coding, Varint64OverflowAtMaxLength) {
+  uint64_t result;
+  // Ten-byte encodings whose final byte sets bits above bit 63.
+  std::string input("\x80\x80\x80\x80\x80\x80\x80\x80\x80\x02");
+  ASSERT_TRUE(GetVarint64Ptr(input.data(), input.data() + input.size(),
+                             &result) == nullptr);
+  input = "\xff\xff\xff\xff\xff\xff\xff\xff\xff\x7f";
+  ASSERT_TRUE(GetVarint64Ptr(input.data(), input.data() + input.size(),
+                             &result) == nullptr);
+  // The maximum value still decodes.
+  input = "\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01";
+  ASSERT_TRUE(GetVarint64Ptr(input.data(), input.data() + input.size(),
+                             &result) == input.data() + input.size());
+  ASSERT_EQ(~static_cast<uint64_t>(0), result);
 }
 
 TEST(Coding, Varint64Truncation) {
