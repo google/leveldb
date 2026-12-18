@@ -93,6 +93,10 @@ const char* GetVarint32PtrFallback(const char* p, const char* limit,
       // More bytes are present
       result |= ((byte & 127) << shift);
     } else {
+      // Reject encodings whose final byte sets bits beyond 32 bits.
+      if (shift == 28 && byte > 0x0f) {
+        return nullptr;
+      }
       result |= (byte << shift);
       *value = result;
       return reinterpret_cast<const char*>(p);
@@ -122,6 +126,10 @@ const char* GetVarint64Ptr(const char* p, const char* limit, uint64_t* value) {
       // More bytes are present
       result |= ((byte & 127) << shift);
     } else {
+      // Reject encodings whose final byte sets bits beyond 64 bits.
+      if (shift == 63 && byte > 1) {
+        return nullptr;
+      }
       result |= (byte << shift);
       *value = result;
       return reinterpret_cast<const char*>(p);
