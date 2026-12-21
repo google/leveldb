@@ -1373,7 +1373,10 @@ void AddBoundaryInputs(const InternalKeyComparator& icmp,
         FindSmallestBoundaryFile(icmp, level_files, largest_key);
 
     // If a boundary file was found advance largest_key, otherwise we're done.
-    if (smallest_boundary_file != NULL) {
+    // A corrupt file whose largest key sorts before its smallest key would
+    // not advance largest_key, so stop there too.
+    if (smallest_boundary_file != NULL &&
+        icmp.Compare(smallest_boundary_file->largest, largest_key) > 0) {
       compaction_files->push_back(smallest_boundary_file);
       largest_key = smallest_boundary_file->largest;
     } else {
