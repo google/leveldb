@@ -61,15 +61,17 @@ class Reader {
   uint64_t LastRecordOffset();
 
  private:
-  // Extend record types with the following special values
+  // Extend record types with the following special values. Keep them outside
+  // the 1-byte on-disk record type range [0, 255] so unknown on-disk types
+  // never collide with internal sentinels.
   enum {
-    kEof = kMaxRecordType + 1,
+    kEof = 256,
     // Returned whenever we find an invalid physical record.
     // Currently there are three situations in which this happens:
     // * The record has an invalid CRC (ReadPhysicalRecord reports a drop)
     // * The record is a 0-length record (No drop is reported)
     // * The record is below constructor's initial_offset (No drop is reported)
-    kBadRecord = kMaxRecordType + 2
+    kBadRecord = 257
   };
 
   // Skips all blocks that are completely before "initial_offset_".
