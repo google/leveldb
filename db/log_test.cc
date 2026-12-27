@@ -122,6 +122,12 @@ class LogTest : public testing::Test {
     reader_ = new Reader(&source_, &report_, true /*checksum*/, initial_offset);
   }
 
+  void StartReadingWithoutChecksum() {
+    delete reader_;
+    reader_ = new Reader(&source_, &report_, false /*checksum*/,
+                         0 /*initial_offset*/);
+  }
+
   void CheckOffsetPastEndReturnsNoRecords(uint64_t offset_past_end) {
     WriteInitialOffsetLog();
     reading_ = true;
@@ -379,6 +385,57 @@ TEST_F(LogTest, BadRecordType) {
   ASSERT_EQ("EOF", Read());
   ASSERT_EQ(3, DroppedBytes());
   ASSERT_EQ("OK", MatchError("unknown record type"));
+}
+
+class UnknownRecordTypeTest : public LogTest,
+                              public testing::WithParamInterface<int> {};
+
+TEST_P(UnknownRecordTypeTest, ReportsCorruptionAndReadsNextRecord) {
+  Write("foo");
+  SetByte(6, static_cast<char>(GetParam()));
+  FixChecksum(0, 3);
+  Write("bar");
+
+  EXPECT_EQ("bar", Read());
+  EXPECT_EQ(3, DroppedBytes());
+  EXPECT_EQ("Corruption: unknown record type " + std::to_string(GetParam()),
+            ReportMessage());
+  EXPECT_EQ("EOF", Read());
+}
+
+INSTANTIATE_TEST_SUITE_P(LogReader, UnknownRecordTypeTest,
+                         testing::Values(5, 6, 7, 128, 255));
+
+TEST_F(LogTest, UnknownRecordTypeWithoutChecksumReadsNextRecord) {
+  Write("foo");
+  const int mid_offset = static_cast<int>(WrittenBytes());
+  Write("mid");
+  // Flip one bit (kFullType=1 -> 5, which previously collided with kEof).
+  SetByte(mid_offset + 6, kFullType ^ 0x04);
+  Write("bar");
+
+  StartReadingWithoutChecksum();
+  EXPECT_EQ("foo", Read());
+  EXPECT_EQ("bar", Read());
+  EXPECT_EQ(3, DroppedBytes());
+  EXPECT_EQ("Corruption: unknown record type 5", ReportMessage());
+  EXPECT_EQ("EOF", Read());
+}
+
+TEST_F(LogTest, UnknownRecordTypeInMiddleOfFragmentedRecord) {
+  Write("foo");
+  SetByte(6, kFirstType);
+  FixChecksum(0, 3);
+  const int mid_offset = static_cast<int>(WrittenBytes());
+  Write("mid");
+  SetByte(mid_offset + 6, 5);  // Previously collided with kEof.
+  FixChecksum(mid_offset, 3);
+  Write("bar");
+
+  EXPECT_EQ("bar", Read());
+  EXPECT_EQ(6, DroppedBytes());
+  EXPECT_EQ("Corruption: unknown record type 5", ReportMessage());
+  EXPECT_EQ("EOF", Read());
 }
 
 TEST_F(LogTest, TruncatedTrailingRecordIsIgnored) {
