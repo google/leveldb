@@ -59,6 +59,11 @@ class LogTest : public testing::Test {
     writer_->AddRecord(Slice(msg));
   }
 
+  Status WriteWithStatus(const std::string& msg) {
+    EXPECT_TRUE(!reading_) << "Write() after starting to read";
+    return writer_->AddRecord(Slice(msg));
+  }
+
   size_t WrittenBytes() const { return dest_.contents_.size(); }
 
   std::string Read() {
@@ -95,6 +100,8 @@ class LogTest : public testing::Test {
   }
 
   void ForceError() { source_.force_error_ = true; }
+
+  void FailNextAppend() { dest_.fail_next_append_ = true; }
 
   size_t DroppedBytes() const { return report_.dropped_bytes_; }
 
@@ -165,10 +172,15 @@ class LogTest : public testing::Test {
     Status Flush() override { return Status::OK(); }
     Status Sync() override { return Status::OK(); }
     Status Append(const Slice& slice) override {
+      if (fail_next_append_) {
+        fail_next_append_ = false;
+        return Status::IOError("injected append error");
+      }
       contents_.append(slice.data(), slice.size());
       return Status::OK();
     }
 
+    bool fail_next_append_ = false;
     std::string contents_;
   };
 
@@ -362,6 +374,21 @@ TEST_F(LogTest, RandomRead) {
 }
 
 // Tests of all the error paths in log_reader.cc follow:
+
+TEST_F(LogTest, TrailerAppendError) {
+  const std::string first = BigString("a", kBlockSize - kHeaderSize - 3);
+  Write(first);
+  ASSERT_EQ(kBlockSize - 3, WrittenBytes());
+
+  FailNextAppend();
+  Status s = WriteWithStatus("foo");
+  ASSERT_FALSE(s.ok());
+  ASSERT_NE(s.ToString().find("injected append error"), std::string::npos);
+
+  ASSERT_EQ(first, Read());
+  ASSERT_EQ("EOF", Read());
+  ASSERT_EQ(0, DroppedBytes());
+}
 
 TEST_F(LogTest, ReadError) {
   Write("foo");
