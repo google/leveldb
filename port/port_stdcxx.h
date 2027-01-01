@@ -37,6 +37,7 @@
 #include <condition_variable>  // NOLINT
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <mutex>  // NOLINT
 #include <string>
 
@@ -90,11 +91,18 @@ class CondVar {
 inline bool Snappy_Compress(const char* input, size_t length,
                             std::string* output) {
 #if HAVE_SNAPPY
+  // The Snappy format encodes the uncompressed length as a 32-bit varint.
+  if constexpr (std::numeric_limits<size_t>::max() >
+                std::numeric_limits<uint32_t>::max()) {
+    if (length > std::numeric_limits<uint32_t>::max()) {
+      return false;
+    }
+  }
   output->resize(snappy::MaxCompressedLength(length));
   size_t outlen;
   snappy::RawCompress(input, length, &(*output)[0], &outlen);
   output->resize(outlen);
-  return true;
+  return outlen > 0;
 #else
   // Silence compiler warnings about unused arguments.
   (void)input;
