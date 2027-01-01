@@ -4,6 +4,8 @@
 
 #include "leveldb/table.h"
 
+#include <cstdint>
+#include <limits>
 #include <map>
 #include <string>
 
@@ -16,6 +18,7 @@
 #include "leveldb/iterator.h"
 #include "leveldb/options.h"
 #include "leveldb/table_builder.h"
+#include "port/port.h"
 #include "table/block.h"
 #include "table/block_builder.h"
 #include "table/format.h"
@@ -861,6 +864,22 @@ TEST_P(CompressionTableTest, ApproximateOffsetOfCompressed) {
   ASSERT_TRUE(Between(c.ApproximateOffsetOf("k04"), min_z, max_z));
   // Have now emitted two large compressible strings, so adjust expected offset.
   ASSERT_TRUE(Between(c.ApproximateOffsetOf("xyz"), 2 * min_z, 2 * max_z));
+}
+
+TEST(TableTest, SnappyCompressRejectsOversizedInput) {
+  if constexpr (std::numeric_limits<size_t>::max() >
+                std::numeric_limits<uint32_t>::max()) {
+    if (!CompressionSupported(kSnappyCompression)) {
+      GTEST_SKIP() << "skipping snappy test: snappy not supported";
+    }
+    const size_t oversized =
+        static_cast<size_t>(std::numeric_limits<uint32_t>::max()) + 1;
+    std::string output = "existing";
+    EXPECT_FALSE(port::Snappy_Compress(nullptr, oversized, &output));
+    EXPECT_EQ(output, "existing");
+  } else {
+    GTEST_SKIP() << "size_t cannot exceed uint32_t max on this platform";
+  }
 }
 
 }  // namespace leveldb
